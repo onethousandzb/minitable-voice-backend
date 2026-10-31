@@ -57,10 +57,9 @@ const CONFIG = {
 // { merchant_id: 'America/Los_Angeles' } —— 时区来自门店真实数据,不写死,自动适配各时区门店。
 const tzCache = {};
 
-// 门店预约人数上下限缓存。来自 reserve/setting 的 people_num_min / people_num_max。
-// { merchant_id: { min: 4, max: 8 } };读不到的那一侧为 null(表示不限制/未知)。
-// 低于 min → 门店不接受(如最小 4 人);高于 max → 大 party 需转人工(由门店直接安排)。
-const partyRangeCache = {};
+// 门店最大预约人数缓存。超过这个数需转人工(大 party 由门店直接安排)。
+// 来自 reserve/setting 的 people_num_max。{ merchant_id: 8 }
+const maxPartyCache = {};
 
 // ────────────────────────────────────────────────────────────
 //  工具:HTTP 返回、鉴权、读 body
@@ -237,29 +236,23 @@ async function getMerchantTimezone(merchant_id) {
   return tz;
 }
 
-// 取门店可 AI 预约的人数上下限(people_num_min / people_num_max)。
-// 从 reserve/setting 的 reserve_inadvance_hours_data 读取。各行可能按日期不同,
-// 取最宽松的区间:min 取各行里最小的,max 取各行里最大的 —— 避免误拦合法人数。
-// 返回 { min, max };读不到的一侧为 null(该侧不限制)。
-async function getPartyRange(merchant_id) {
-  if (partyRangeCache[merchant_id] !== undefined) return partyRangeCache[merchant_id];
-  let min = null, max = null;
+// 取门店可 AI 预约的最大人数(people_num_max)。超过则需转人工。
+// 从 reserve/setting 读取;取配置里出现的最大的 people_num_max。查不到返回 null(表示不限制/未知)。
+async function getMaxPartySize(merchant_id) {
+  if (maxPartyCache[merchant_id] !== undefined) return maxPartyCache[merchant_id];
+  let max = null;
   try {
     const setting = await callSAAS('/weapp/voice-agent/reserve/setting', { sid: merchant_id });
     const arr = setting?.reserve_inadvance_hours_data || [];
     for (const row of arr) {
-      if (row.people_num_min != null) {
-        const v = Number(row.people_num_min);
-        if (!Number.isNaN(v) && v > 0 && (min === null || v < min)) min = v;
-      }
       if (row.people_num_max != null) {
         const v = Number(row.people_num_max);
-        if (!Number.isNaN(v) && v > 0 && (max === null || v > max)) max = v;
+        if (!Number.isNaN(v) && (max === null || v > max)) max = v;
       }
     }
   } catch (e) { /* 读不到就当不限制 */ }
-  partyRangeCache[merchant_id] = { min, max };
-  return { min, max };
+  maxPartyCache[merchant_id] = max;
+  return max;
 }
 
 // 把 "今天/给定日期 + 7:00 PM" 在指定时区转成他们要的 "YYYY-MM-DD HH:MM" 字符串。
@@ -353,31 +346,15 @@ async function handleCheckAvailability(body) {
     return { _status: 400, error: 'Missing store_id, time or party_size' };
   }
 
-  // 人数上下限检查:在查位之前先卡,避免「先说 available 最后才说不能订」。
-  const party = Number(party_size);
-  const { min: minParty, max: maxParty } = await getPartyRange(store_id);
-
-  // 太小:低于门店最小预约人数 → 门店不接受,不去查位,让 AI 当场说清楚。
-  if (minParty != null && party < minParty) {
-    return {
-      available: false,
-      too_small: true,
-      min_party_size: minParty,
-      max_party_size: maxParty,
-      alternatives: [],
-      message: `This restaurant does not accept reservations for fewer than ${minParty} guests. The minimum reservation size is ${minParty}. Tell the guest this restaurant doesn't take reservations below ${minParty} people and the minimum is ${minParty}.`,
-    };
-  }
-
-  // 太大:超过门店可 AI 预约的最大人数 → 需转人工(大 party 由门店直接安排),不去查位。
-  if (maxParty != null && party > maxParty) {
+  // 大 party 检查:超过门店可 AI 预约的最大人数,需转人工,不去查位。
+  const maxParty = await getMaxPartySize(store_id);
+  if (maxParty != null && Number(party_size) > maxParty) {
     return {
       available: false,
       too_large: true,
       max_party_size: maxParty,
-      min_party_size: minParty,
       alternatives: [],
-      message: `A party of ${party} is above the maximum of ${maxParty} that can be booked automatically. Large parties are arranged directly with the restaurant — tell the guest you'll connect them with the restaurant, and transfer the call.`,
+      message: `A party of ${party_size} is above the maximum of ${maxParty} that can be booked automatically. Parties of ${maxParty + 1} or more are arranged directly with the restaurant — the guest should be transferred to the restaurant.`,
     };
   }
 
@@ -725,6 +702,87 @@ async function handleJoinWaitlist(body) {
 }
 
 // ────────────────────────────────────────────────────────────
+//  接口 6.5:查当前等位状态  POST /waitlist-status
+//  → waitlist/status/check(只要 merchant_id)
+//
+//  客人问"现在排队情况/要等多久"时调。SAAS 按人数分组返回 A/B/C,
+//  每组给 parties_ahead_count(前面几桌)+ 人数范围 from/to_people_number。
+//  重点:系统只给"前面几桌",不给"等待时间"。所以 AI 只能说桌数,
+//  被问时间时如实说"只能告诉你前面有几桌",绝不编时间。
+//
+//  AI 侧入参: { store_id, party_size(可选) }
+//  - 传了 party_size → 只返回该人数对应那组的 parties_ahead;
+//  - 没传 → 返回各组概况。
+// ────────────────────────────────────────────────────────────
+async function handleWaitlistStatus(body) {
+  const { store_id, party_size } = body;
+  if (!store_id) return { _status: 400, error: 'Missing store_id' };
+
+  const resp = await callSAAS('/weapp/voice-agent/waitlist/status/check', { merchant_id: store_id });
+
+  // status 非正常(如未开放等位)→ 告诉 AI 当前查不到等位状态。
+  const est = resp && resp.wait_estimate;
+  if (!est) {
+    return {
+      available: false,
+      message: 'Waitlist status is not available right now.',
+      note_for_ai: 'Only tell the guest how many parties are ahead. Never state or estimate a wait time in minutes.',
+    };
+  }
+
+  // 整理各组:{ group, parties_ahead, from_people, to_people }
+  const groups = [];
+  for (const key of ['A', 'B', 'C']) {
+    const g = est[key];
+    if (g && g.parties_ahead_count != null) {
+      groups.push({
+        group: key,
+        parties_ahead: Number(g.parties_ahead_count),
+        from_people: g.from_people_number,
+        to_people: g.to_people_number,
+      });
+    }
+  }
+  if (!groups.length) {
+    return {
+      available: false,
+      message: 'Waitlist status is not available right now.',
+      note_for_ai: 'Only tell the guest how many parties are ahead. Never state or estimate a wait time in minutes.',
+    };
+  }
+
+  // 传了人数 → 找覆盖该人数的那组。
+  const p = party_size != null ? Number(party_size) : null;
+  let picked = null;
+  if (p != null && !Number.isNaN(p)) {
+    picked = groups.find(g =>
+      (g.from_people == null || p >= g.from_people) &&
+      (g.to_people == null || p <= g.to_people)
+    ) || null;
+  }
+
+  if (picked) {
+    const n = picked.parties_ahead;
+    return {
+      available: true,
+      party_size: p,
+      parties_ahead: n,
+      // 关键:只给桌数,不给时间。
+      message: `For a party of ${p}, there ${n === 1 ? 'is' : 'are'} currently ${n} ${n === 1 ? 'party' : 'parties'} ahead in line.`,
+      note_for_ai: 'Only tell the guest the number of parties ahead. The system does not provide a wait time — if asked how long, say you can only share how many parties are ahead, not an estimated time.',
+    };
+  }
+
+  // 没传人数 / 没匹配到组 → 给各组概况,交给 AI 按客人人数挑。
+  return {
+    available: true,
+    groups,
+    message: 'Here is the current line by party size. Tell the guest how many parties are ahead for their group.',
+    note_for_ai: 'Only tell the guest the number of parties ahead for their party size. Never state or estimate a wait time in minutes — the system does not provide one.',
+  };
+}
+
+// ────────────────────────────────────────────────────────────
 //  接口 7:call-ahead 等位  POST /join-call-ahead
 //  注意:他们字段名不同 —— sid / phone_num / people_num,时间用 join_time
 // ────────────────────────────────────────────────────────────
@@ -807,6 +865,7 @@ const routes = {
   '/modify-reservation': handleModifyReservation,
   '/cancel-reservation': handleCancelReservation,
   '/join-waitlist': handleJoinWaitlist,
+  '/waitlist-status': handleWaitlistStatus,
   '/join-call-ahead': handleJoinCallAhead,
   '/send-order-link': handleSendOrderLink,
 };
