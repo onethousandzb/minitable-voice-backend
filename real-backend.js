@@ -57,9 +57,10 @@ const CONFIG = {
 // { merchant_id: 'America/Los_Angeles' } —— 时区来自门店真实数据,不写死,自动适配各时区门店。
 const tzCache = {};
 
-// 门店最大预约人数缓存。超过这个数需转人工(大 party 由门店直接安排)。
-// 来自 reserve/setting 的 people_num_max。{ merchant_id: 8 }
-const maxPartyCache = {};
+// 门店预约人数上下限缓存。来自 reserve/setting 的 people_num_min / people_num_max。
+// { merchant_id: { min: 4, max: 8 } };读不到的那一侧为 null(该侧不限制/未知)。
+// 低于 min → 门店不接受小桌预约;高于 max → 大 party 需转人工。
+const partyRangeCache = {};
 
 // ────────────────────────────────────────────────────────────
 //  工具:HTTP 返回、鉴权、读 body
@@ -236,23 +237,29 @@ async function getMerchantTimezone(merchant_id) {
   return tz;
 }
 
-// 取门店可 AI 预约的最大人数(people_num_max)。超过则需转人工。
-// 从 reserve/setting 读取;取配置里出现的最大的 people_num_max。查不到返回 null(表示不限制/未知)。
-async function getMaxPartySize(merchant_id) {
-  if (maxPartyCache[merchant_id] !== undefined) return maxPartyCache[merchant_id];
-  let max = null;
+// 取门店可 AI 预约的人数上下限(people_num_min / people_num_max)。
+// 从 reserve/setting 的 reserve_inadvance_hours_data 读取。各行可能按日期不同,
+// 取最宽松区间:min 取各行里最小的,max 取各行里最大的 —— 避免误拦合法人数。
+// 返回 { min, max };读不到的一侧为 null(该侧不限制)。
+async function getPartyRange(merchant_id) {
+  if (partyRangeCache[merchant_id] !== undefined) return partyRangeCache[merchant_id];
+  let min = null, max = null;
   try {
     const setting = await callSAAS('/weapp/voice-agent/reserve/setting', { sid: merchant_id });
     const arr = setting?.reserve_inadvance_hours_data || [];
     for (const row of arr) {
+      if (row.people_num_min != null) {
+        const v = Number(row.people_num_min);
+        if (!Number.isNaN(v) && v > 0 && (min === null || v < min)) min = v;
+      }
       if (row.people_num_max != null) {
         const v = Number(row.people_num_max);
-        if (!Number.isNaN(v) && (max === null || v > max)) max = v;
+        if (!Number.isNaN(v) && v > 0 && (max === null || v > max)) max = v;
       }
     }
   } catch (e) { /* 读不到就当不限制 */ }
-  maxPartyCache[merchant_id] = max;
-  return max;
+  partyRangeCache[merchant_id] = { min, max };
+  return { min, max };
 }
 
 // 把 "今天/给定日期 + 7:00 PM" 在指定时区转成他们要的 "YYYY-MM-DD HH:MM" 字符串。
@@ -346,15 +353,31 @@ async function handleCheckAvailability(body) {
     return { _status: 400, error: 'Missing store_id, time or party_size' };
   }
 
-  // 大 party 检查:超过门店可 AI 预约的最大人数,需转人工,不去查位。
-  const maxParty = await getMaxPartySize(store_id);
-  if (maxParty != null && Number(party_size) > maxParty) {
+  // 人数上下限检查:在查位之前先卡,避免「先说 available 最后才说不能订」。
+  const party = Number(party_size);
+  const { min: minParty, max: maxParty } = await getPartyRange(store_id);
+
+  // 太小:低于门店最小预约人数 → 门店不接受小桌预约,不去查位,让 AI 当场说清楚。
+  if (minParty != null && party < minParty) {
+    return {
+      available: false,
+      too_small: true,
+      min_party_size: minParty,
+      max_party_size: maxParty,
+      alternatives: [],
+      message: `This restaurant only accepts reservations for parties of ${minParty} or more. A party of ${party} is below the minimum, so it cannot be booked — smaller parties are welcome to walk in. Tell the guest reservations are for ${minParty} or more.`,
+    };
+  }
+
+  // 太大:超过门店可 AI 预约的最大人数 → 需转人工(大 party 由门店直接安排),不去查位。
+  if (maxParty != null && party > maxParty) {
     return {
       available: false,
       too_large: true,
       max_party_size: maxParty,
+      min_party_size: minParty,
       alternatives: [],
-      message: `A party of ${party_size} is above the maximum of ${maxParty} that can be booked automatically. Parties of ${maxParty + 1} or more are arranged directly with the restaurant — the guest should be transferred to the restaurant.`,
+      message: `A party of ${party} is above the maximum of ${maxParty} that can be booked automatically. Large parties are arranged directly with the restaurant — tell the guest you'll connect them with the restaurant, and transfer the call.`,
     };
   }
 
